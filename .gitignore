@@ -1,0 +1,15 @@
+# Cargo build output
+/target/
+
+# Screenshots generated with --screenshot during checks
+/shots/
+
+# OS / editor clutter
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Build-process notes (kept locally for the craft tool, not published)
+/MECHANICS.md
+/mechanics.json
