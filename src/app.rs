@@ -844,9 +844,11 @@ impl RepoTab {
                     continue;
                 }
                 if let Some((from, to)) = sel_range_on(s, e, hi, li) {
-                    let from = clamp_boundary(&l.text, from);
-                    let to = clamp_boundary(&l.text, to.min(l.text.len()));
-                    out.push(l.text[from..to.max(from)].to_string());
+                    let shown = sel.rendered.then(|| crate::md_view::role(l, sel.side).map(|m| crate::md_view::row_text(m, l))).flatten();
+                    let text = shown.as_deref().unwrap_or(&l.text);
+                    let from = clamp_boundary(text, from);
+                    let to = clamp_boundary(text, to.min(text.len()));
+                    out.push(text[from..to.max(from)].to_string());
                 }
             }
         }
@@ -1348,6 +1350,7 @@ impl MergeApp {
                         side: 2,
                         anchor: SelPos { hunk: *hunk, line: *from, byte: 0 },
                         head: SelPos { hunk: *hunk, line: *to, byte: usize::MAX },
+                        rendered: self.view.render_markdown && crate::markdown::is_markdown(key.split_once(':').map_or(key.as_str(), |(_, p)| p)),
                     });
                     t.sync_line_sel_from_text();
                 }
@@ -3500,6 +3503,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Rendered Markdown can be selected and copied like source: dragging across the rendered
+    /// rows copies the text as shown (no `**` or backticks, table cells split by tabs).
+    #[test]
+    fn select_and_copy_rendered_markdown() {
+        let (dir, repo) = mock_repo("mdselect");
+        std::fs::write(dir.join("guide.md"), "old\n").unwrap();
+        repo.run(&["add", "guide.md"]).unwrap();
+        repo.run(&["-c", "user.name=A", "-c", "user.email=a@x", "-c", "commit.gpgsign=false", "commit", "-qm", "guide"]).unwrap();
+        std::fs::write(dir.join("guide.md"), "# Weather Guide\n\nReadings use **degrees** and `wind`.\n\n| Sensor | Pin |\n|---|---|\n| Wind | 6 |\n").unwrap();
+        repo.run(&["-c", "user.name=A", "-c", "user.email=a@x", "-c", "commit.gpgsign=false", "commit", "-qam", "write the guide"]).unwrap();
+        let head = hash_of(&repo, "HEAD");
+        let ctx = egui::Context::default();
+        let mut app = MergeApp::with_ctx(&ctx, vec![dir.clone()], Some(false), Some(std::env::temp_dir().join("unused.png")));
+        app.view.render_markdown = true;
+        app.view.wrap = false;
+        // Show only guide.md from that commit.
+        app.tabs[0].select(Selection::Commit(head.clone()));
+        let start = Instant::now();
+        while app.tabs[0].details.as_ref().is_none_or(|d| d.hash != head) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+            frame_out(&ctx, &mut app, vec![]);
+        }
+        app.tabs[0].detail_file = Some(FileKey::of("commit", "guide.md"));
+        for _ in 0..3 {
+            frame_out(&ctx, &mut app, vec![]);
+        }
+        // Find the rendered rows: the text cursor shows over them.
+        let x = 1000.0;
+        let text_ys: Vec<f32> = (0..250)
+            .map(|k| 140.0 + k as f32 * 3.0)
+            .filter(|&y| frame_out(&ctx, &mut app, vec![egui::Event::PointerMoved(egui::pos2(x, y))]).platform_output.cursor_icon == egui::CursorIcon::Text)
+            .collect();
+        assert!(text_ys.len() > 20, "the rendered rows are on screen: {text_ys:?}");
+        let (top, bottom) = (text_ys[0] + 1.0, *text_ys.last().unwrap() - 1.0);
+        let press = |p: egui::Pos2, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let (from, to) = (egui::pos2(880.0, top), egui::pos2(1430.0, bottom));
+        frame_out(&ctx, &mut app, vec![egui::Event::PointerMoved(from), press(from, true)]);
+        for k in 1..=10 {
+            let p = from + (to - from) * (k as f32 / 10.0);
+            frame_out(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
+        }
+        frame_out(&ctx, &mut app, vec![press(to, false)]);
+        let sel = app.tabs[0].text_sel.clone().expect("dragging selects");
+        assert!(sel.rendered, "the selection is on the rendered text");
+        let copied = app.tabs[0].selected_text().expect("something is selected");
+        for shown in ["Weather Guide", "Readings use degrees and wind.", "Sensor\tPin", "Wind\t6"] {
+            assert!(copied.contains(shown), "{shown:?} in {copied:?}");
+        }
+        assert!(!copied.contains("**") && !copied.contains('`') && !copied.contains('#') && !copied.contains('|'), "no Markdown marks: {copied:?}");
+        // ⌘C copies it (the same path as the menu's Copy).
+        let out = frame_out(&ctx, &mut app, vec![egui::Event::Copy]);
+        let clip = out.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+        assert_eq!(clip.as_deref(), Some(copied.as_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The Files tab's magnifier reacts to the pointer (hover) and toggles the filter on click.
     #[test]
     fn files_filter_button_hovers_and_clicks() {
@@ -3545,6 +3605,7 @@ mod tests {
             side: 2,
             anchor: SelPos { hunk: 0, line: idx("gamma"), byte: 2 },
             head: SelPos { hunk: 0, line: idx("epsilon"), byte: 3 },
+            rendered: false,
         });
         t.sync_line_sel_from_text();
         let (_, _, chosen) = t.line_sel.clone().unwrap();
@@ -3820,6 +3881,9 @@ pub struct TextSel {
     pub side: u8,
     pub anchor: SelPos,
     pub head: SelPos,
+    /// Made on rendered Markdown: `byte`s count in each line's shown text
+    /// (`md_view::row_text`), and that's what's copied.
+    pub rendered: bool,
 }
 
 impl TextSel {

@@ -630,8 +630,18 @@ impl MergeApp {
         self.handle_events(evs);
     }
 
+    /// Whether the file with this key ("section:path") is on show as rendered Markdown.
+    fn shows_rendered(&self, key: &str) -> bool {
+        let path = key.split_once(':').map_or(key, |(_, p)| p);
+        crate::markdown::is_markdown(path) && self.tabs.get(self.active).and_then(|t| t.md_override.get(path).copied()).unwrap_or(self.view.render_markdown)
+    }
+
     fn handle_events(&mut self, evs: Vec<Ev>) {
         for ev in evs {
+            let rendered = match &ev {
+                Ev::SelStart { key, .. } | Ev::SelRange { key, .. } | Ev::SelLine { key, .. } => self.shows_rendered(key),
+                _ => false,
+            };
             let tab = &mut self.tabs[self.active];
             match ev {
                 Ev::Toggle(k) => {
@@ -640,7 +650,7 @@ impl MergeApp {
                 Ev::SelStart { key, side, pos, extend } => {
                     match &mut tab.text_sel {
                         Some(t) if extend && t.key == key && t.side == side => t.head = pos,
-                        _ => tab.text_sel = Some(crate::app::TextSel { key, side, anchor: pos, head: pos }),
+                        _ => tab.text_sel = Some(crate::app::TextSel { key, side, anchor: pos, head: pos, rendered }),
                     }
                     tab.sel_dragging = true;
                     tab.sync_line_sel_from_text();
@@ -654,7 +664,7 @@ impl MergeApp {
                     }
                 }
                 Ev::SelRange { key, side, anchor, head } => {
-                    tab.text_sel = Some(crate::app::TextSel { key, side, anchor, head });
+                    tab.text_sel = Some(crate::app::TextSel { key, side, anchor, head, rendered });
                     tab.sel_dragging = false;
                     tab.sync_line_sel_from_text();
                 }
@@ -673,7 +683,7 @@ impl MergeApp {
                                 t.head = end;
                             }
                         }
-                        _ => tab.text_sel = Some(crate::app::TextSel { key, side, anchor: start, head: end }),
+                        _ => tab.text_sel = Some(crate::app::TextSel { key, side, anchor: start, head: end, rendered }),
                     }
                     tab.sel_dragging = true;
                     tab.sync_line_sel_from_text();
@@ -721,6 +731,11 @@ impl MergeApp {
                     self.save_settings();
                 }
                 Ev::SetRendered { path, on } => {
+                    // A selection counts in the old view's text: it no longer fits.
+                    if tab.text_sel.as_ref().is_some_and(|t| t.key.ends_with(&format!(":{path}"))) {
+                        tab.text_sel = None;
+                        tab.line_sel = None;
+                    }
                     tab.md_override.insert(path, on);
                 }
                 Ev::CommitFile { path, revert } => {
@@ -1295,8 +1310,9 @@ fn paint_line_block(p: &egui::Painter, pal: &Palette, cell: Rect, staged_sel: (b
 }
 
 /// A diff line shown as rendered Markdown: the same row, numbers and colours as the source
-/// view; text selection gives way to whole-line selection (click the numbers, or
-/// triple-click), which is what Stage Lines uses.
+/// view, and the same text selection, over the text as shown (`md_view::row_text`): press and
+/// drag (across lines too), double-click a word, triple-click or click the numbers for whole
+/// lines. Its selectable texts are laid end to end in that text, a tab between table cells.
 #[allow(clippy::too_many_arguments)]
 fn md_cell(
     ui: &mut Ui,
@@ -1306,6 +1322,7 @@ fn md_cell(
     nums: &[(f32, Option<u32>)],
     l: &DiffLine,
     row: &crate::md_view::MdRow,
+    sel_range: Option<(usize, usize)>,
     staged_sel: (bool, bool, bool),
     id: egui::Id,
     ctx: (&str, usize, usize, u8),
@@ -1327,20 +1344,71 @@ fn md_cell(
             p.text(pos2(cell.min.x + right, ny), Align2::RIGHT_CENTER, n.to_string(), theme::mono_font(), pal.diff_gutter_fg);
         }
     }
-    row.paint(&p, pos2(text_left + 2.0, cell.min.y));
+    let origin = pos2(text_left + 2.0, cell.min.y);
+    // The selectable texts with where each starts in the line's shown text.
+    let mut segs: Vec<(egui::Pos2, &std::sync::Arc<egui::Galley>, usize)> = vec![];
+    let mut at_byte = 0;
+    for (at, g) in row.texts() {
+        segs.push((origin + at, g, at_byte));
+        at_byte += g.text().len() + 1; // and the tab after it
+    }
+    let shown_len = at_byte.saturating_sub(1);
+    // The selection, behind the text; past the end of the line it takes the line break too.
+    if let Some((a, b)) = sel_range {
+        for (o, g, start) in &segs {
+            let text = g.text();
+            let (from, to) = (a.max(*start).min(start + text.len()), b.min(start + text.len()));
+            if from < to {
+                let (cf, ct) = (chars_before(text, from - start), chars_before(text, to - start));
+                for r in char_span_rects(g, cf, ct) {
+                    p.rect_filled(r.translate(o.to_vec2()), 2, pal.text_sel);
+                }
+            }
+        }
+        if b == usize::MAX && a <= shown_len {
+            let end = segs.last().map(|(o, g, _)| {
+                let r = g.pos_from_cursor(egui::text::CCursor::new(g.text().chars().count()));
+                Rect::from_min_size(*o + r.min.to_vec2(), vec2(7.0, r.height().max(LINE_H - 2.0)))
+            });
+            p.rect_filled(end.unwrap_or_else(|| Rect::from_min_size(origin + vec2(0.0, 2.0), vec2(7.0, LINE_H - 2.0))), 2, pal.text_sel);
+        }
+    }
+    row.paint(&p, origin);
     paint_line_block(&p, pal, cell, staged_sel);
-    let resp = ui.interact(cell, id, Sense::click());
-    let pressed_here = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
-    let in_gutter = ui.input(|i| i.pointer.interact_pos()).is_some_and(|pt| pt.x < text_left);
-    if resp.triple_clicked() || (pressed_here && in_gutter) {
+
+    let resp = ui.interact(cell, id, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
+    // Where in the shown text the pointer is: in the text it's over, else the nearest one.
+    let byte_under = |pt: egui::Pos2| -> usize {
+        let dist = |(o, g, _): &(egui::Pos2, &std::sync::Arc<egui::Galley>, usize)| Rect::from_min_size(*o, g.size()).distance_sq_to_pos(pt);
+        match segs.iter().min_by(|x, y| dist(x).total_cmp(&dist(y))) {
+            Some((o, g, start)) => start + byte_at(g, *o, pt, g.text()),
+            None => 0,
+        }
+    };
+    let pos_at = |pt: egui::Pos2| crate::app::SelPos { hunk: hi, line: li, byte: byte_under(pt) };
+    if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
         let shift = ui.input(|i| i.modifiers.shift);
-        evs.push(Ev::SelLine { key: key.to_string(), side, hunk: hi, line: li, extend: shift && !resp.triple_clicked() });
+        let pressed_here = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+        if resp.triple_clicked() || (pressed_here && pt.x < text_left) {
+            evs.push(Ev::SelLine { key: key.to_string(), side, hunk: hi, line: li, extend: shift && !resp.triple_clicked() });
+        } else if resp.double_clicked() {
+            let shown = segs.iter().map(|(_, g, _)| g.text()).collect::<Vec<_>>().join("\t");
+            let (a, b) = word_at(&shown, byte_under(pt));
+            evs.push(Ev::SelRange { key: key.to_string(), side, anchor: crate::app::SelPos { hunk: hi, line: li, byte: a }, head: crate::app::SelPos { hunk: hi, line: li, byte: b } });
+        } else if pressed_here {
+            evs.push(Ev::SelStart { key: key.to_string(), side, pos: pos_at(pt), extend: shift });
+        } else if opts.dragging && ui.input(|i| i.pointer.primary_down()) && cell.contains(pt) {
+            evs.push(Ev::SelMove { key: key.to_string(), side, pos: pos_at(pt) });
+        }
     }
     resp.context_menu(|ui| {
         if ui.add_enabled(opts.has_selection, egui::Button::new("Copy")).clicked() {
             evs.push(Ev::CopySelection);
         }
-        if ui.button("Copy Line").on_hover_text("The line's Markdown source").clicked() {
+        if ui.button("Copy Line").clicked() {
+            ui.ctx().copy_text(segs.iter().map(|(_, g, _)| g.text()).collect::<Vec<_>>().join("\t"));
+        }
+        if ui.button("Copy Line as Markdown").on_hover_text("The line's Markdown source").clicked() {
             ui.ctx().copy_text(l.text.clone());
         }
         if ui.button("Show Markdown Source").clicked() {
@@ -1367,14 +1435,6 @@ impl Laid {
     }
 }
 
-/// The Markdown role a line shows with on one side (0 old, 1 new, 2 inline).
-fn md_of(l: &DiffLine, side: u8) -> Option<&crate::markdown::MdLine> {
-    let p = l.md.as_ref()?;
-    match (side, &l.kind) {
-        (0, _) | (_, LineKind::Removed) => p.old.as_ref().or(p.new.as_ref()),
-        _ => p.new.as_ref().or(p.old.as_ref()),
-    }
-}
 
 /// Whether a diff line fits on one row at `wrap_w` (code font: every character `cw` wide, a tab
 /// up to four), so its height is known without laying it out.
@@ -1620,7 +1680,7 @@ fn file_diff(
                 }
                 shown += 1;
                 // Off screen and too short to wrap on either side: one row, not laid out.
-                let one_row = |i: Option<usize>, side: u8| i.is_none_or(|i| fits_one_row(&h.lines[i].text, cw, wrap_w) && md_of(&h.lines[i], side).filter(|_| rendered).is_none());
+                let one_row = |i: Option<usize>, side: u8| i.is_none_or(|i| fits_one_row(&h.lines[i].text, cw, wrap_w) && crate::md_view::role(&h.lines[i], side).filter(|_| rendered).is_none());
                 if one_row(lo, 0) && one_row(ro, 1) && !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(w, LINE_H))) {
                     ui.allocate_exact_size(vec2(w, LINE_H), Sense::hover());
                     continue;
@@ -1628,7 +1688,7 @@ fn file_diff(
                 let lay = |side: u8, i: usize| -> Laid {
                     let l = &h.lines[i];
                     let fg = line_colors(pal, l).1;
-                    match md_of(l, side).filter(|_| rendered) {
+                    match crate::md_view::role(l, side).filter(|_| rendered) {
                         Some(m) => Laid::Md(crate::md_view::layout(ui, pal, m, l, fg, half - sbs_text_x - 12.0, LINE_H)),
                         None => Laid::Text(line_galley(ui, pal, l, fg, wrap_w, range_for(i, side))),
                     }
@@ -1653,7 +1713,7 @@ fn file_diff(
                     let fg = line_colors(pal, l).1;
                     match g {
                         Laid::Text(g) => diff_cell(ui, pal, cr, sbs_text_x, &[(sbs_num_right, n)], l, g, fg, range_for(li, side), caret_for(li, side), staged(li, side), ui.scope_id().with(("sbs", key, hi, li, side)), (key, hi, li, side), opts, f, evs),
-                        Laid::Md(row) => md_cell(ui, pal, cr, sbs_text_x, &[(sbs_num_right, n)], l, &row, staged(li, side), ui.scope_id().with(("sbs", key, hi, li, side)), (key, hi, li, side), opts, f, evs),
+                        Laid::Md(row) => md_cell(ui, pal, cr, sbs_text_x, &[(sbs_num_right, n)], l, &row, range_for(li, side), staged(li, side), ui.scope_id().with(("sbs", key, hi, li, side)), (key, hi, li, side), opts, f, evs),
                     }
                 }
                 // Divider between the two sides.
@@ -1666,11 +1726,11 @@ fn file_diff(
                 }
                 shown += 1;
                 let fg = line_colors(pal, l).1;
-                if let Some(m) = md_of(l, 2).filter(|_| rendered) {
+                if let Some(m) = crate::md_view::role(l, 2).filter(|_| rendered) {
                     let row = crate::md_view::layout(ui, pal, m, l, fg, w - text_x - 12.0, LINE_H);
                     let (lr, _) = ui.allocate_exact_size(vec2(w, row.height), Sense::hover());
                     if ui.is_rect_visible(lr) {
-                        md_cell(ui, pal, lr, text_x, &[(old_right, l.old_no), (new_right, l.new_no)], l, &row, staged(li, 2), ui.scope_id().with(("line", key, hi, li)), (key, hi, li, 2), opts, f, evs);
+                        md_cell(ui, pal, lr, text_x, &[(old_right, l.old_no), (new_right, l.new_no)], l, &row, range_for(li, 2), staged(li, 2), ui.scope_id().with(("line", key, hi, li)), (key, hi, li, 2), opts, f, evs);
                     }
                     continue;
                 }

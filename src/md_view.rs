@@ -19,7 +19,10 @@ const BODY: f32 = 14.0;
 const LIST_INDENT: f32 = 20.0;
 
 enum Item {
+    /// Text that can be selected and copied.
     Text(Vec2, Arc<egui::Galley>, Color32),
+    /// Text that's only a mark: a list number, a code block's language.
+    Label(Vec2, Arc<egui::Galley>, Color32),
     Fill(Rect, Color32, egui::CornerRadius),
     Line(Pos2, Pos2, Stroke),
     Dot(Pos2, f32, Color32),
@@ -54,18 +57,27 @@ impl MdRow {
                 Item::Box(r, s) => {
                     p.rect_stroke(r.translate(o), 2, *s, egui::StrokeKind::Inside);
                 }
-                Item::Text(at, g, c) => {
+                Item::Text(at, g, c) | Item::Label(at, g, c) => {
                     p.galley(origin + *at, g.clone(), *c);
                 }
             }
         }
     }
 
+    /// The row's selectable texts in reading order (where, relative to the content's
+    /// top-left corner, and the laid-out text). Their texts, joined by tabs, are `row_text`.
+    pub fn texts(&self) -> impl Iterator<Item = (Vec2, &Arc<egui::Galley>)> {
+        self.items.iter().filter_map(|it| match it {
+            Item::Text(at, g, _) => Some((*at, g)),
+            _ => None,
+        })
+    }
+
     fn shift(mut self, dx: f32) -> Self {
         let d = vec2(dx, 0.0);
         for it in &mut self.items {
             match it {
-                Item::Text(at, _, _) => *at += d,
+                Item::Text(at, _, _) | Item::Label(at, _, _) => *at += d,
                 Item::Fill(r, _, _) | Item::Box(r, _) => *r = r.translate(d),
                 Item::Line(a, b, _) => {
                     *a += d;
@@ -168,6 +180,29 @@ fn col_widths(ui: &Ui, t: &Table, w: f32) -> Vec<f32> {
     ws
 }
 
+/// The role a diff line shows with on one side (0 old, 1 new, 2 inline), if it has one.
+pub fn role(l: &DiffLine, side: u8) -> Option<&MdLine> {
+    let p = l.md.as_ref()?;
+    match (side, &l.kind) {
+        (0, _) | (_, crate::git::LineKind::Removed) => p.old.as_ref().or(p.new.as_ref()),
+        _ => p.new.as_ref().or(p.old.as_ref()),
+    }
+}
+
+/// The text a rendered line shows, as it's selected and copied: what you read, without the
+/// Markdown marks; table cells separated by tabs (so they paste as columns). It's the
+/// selectable texts `layout` makes, joined by tabs, worked out without laying anything out.
+pub fn row_text(m: &MdLine, l: &DiffLine) -> String {
+    match &m.block {
+        Block::Blank | Block::SetextRule | Block::Rule | Block::FenceOpen(_) | Block::FenceClose | Block::TableSep(_) => String::new(),
+        Block::Code(_) | Block::IndentCode | Block::FrontMatter => l.text.clone(),
+        Block::Html | Block::Comment => l.text.trim().to_string(),
+        Block::Quote(_, inner) => row_text(&MdLine { block: (**inner).clone(), content: m.content.clone(), cells: vec![] }, l),
+        Block::TableRow { table, .. } => (0..table.cols.len()).map(|c| markdown::plain(m.cells.get(c).map(String::as_str).unwrap_or(""))).collect::<Vec<_>>().join("\t"),
+        Block::Heading(_) | Block::SetextText(_) | Block::Para | Block::Item(..) | Block::ItemCont(_) => markdown::plain(&m.content),
+    }
+}
+
 /// Lay out one Markdown line in `w` points. `fg` is the line's text colour (it follows the
 /// added/removed colours); `l` gives code lines their syntax colours.
 pub fn layout(ui: &Ui, pal: &Palette, m: &MdLine, l: &DiffLine, fg: Color32, w: f32, line_h: f32) -> MdRow {
@@ -208,7 +243,7 @@ pub fn layout(ui: &Ui, pal: &Palette, m: &MdLine, l: &DiffLine, fg: Color32, w: 
                 },
                 Marker::Ordered(n) => {
                     let ng = ui.ctx().fonts_mut(|f| f.layout_no_wrap(n.clone(), FontId::proportional(BODY), fg));
-                    row.items.push(Item::Text(vec2(x - 5.0 - ng.size().x, y0), ng, fg));
+                    row.items.push(Item::Label(vec2(x - 5.0 - ng.size().x, y0), ng, fg));
                 }
                 Marker::Task(done) => {
                     // Drawn like the app's checkboxes.
@@ -240,7 +275,7 @@ pub fn layout(ui: &Ui, pal: &Palette, m: &MdLine, l: &DiffLine, fg: Color32, w: 
             let mut items = vec![Item::Fill(Rect::from_min_max(pos2(0.0, 4.0), pos2(w, line_h)), code_bg(pal), egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 })];
             if !lang.is_empty() {
                 let g = ui.ctx().fonts_mut(|f| f.layout_no_wrap(lang.clone(), theme::small_font(), muted));
-                items.push(Item::Text(vec2(w - 8.0 - g.size().x, (4.0 + line_h - g.size().y) / 2.0), g, muted));
+                items.push(Item::Label(vec2(w - 8.0 - g.size().x, (4.0 + line_h - g.size().y) / 2.0), g, muted));
             }
             MdRow { height: line_h, items }
         }
@@ -321,6 +356,9 @@ mod tests {
             let mut heights = vec![];
             for (m, t) in roles.iter().zip(lines.iter()) {
                 let row = layout(ui, &pal, m, &line(t), pal.diff_fg, w, 17.0);
+                // What's selected and copied is exactly what's shown.
+                let shown: Vec<String> = row.texts().map(|(_, g)| g.text().to_string()).collect();
+                assert_eq!(shown.join("\t"), row_text(m, &line(t)), "{t:?}");
                 assert!(row.height >= 17.0, "{t:?}");
                 for it in &row.items {
                     if let Item::Text(at, g, _) = it {
